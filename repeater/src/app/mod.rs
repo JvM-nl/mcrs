@@ -13,6 +13,7 @@ mod neighbours;
 pub mod periodic;
 mod protocol_log;
 pub mod radio_metrics;
+pub mod ratelimit;
 pub mod regions;
 mod remote;
 pub mod telnet;
@@ -155,6 +156,10 @@ pub struct AppContext<P, S> {
     last_rssi: AtomicI16,
     noise_floor_dbm: Cell<Option<i16>>,
     pub(crate) fem_gain_support: FemGainSupport,
+    /// State of `ratelimit.flood.scoped`. It is a `RefCell`: borrow it only
+    /// briefly and never hold the borrow across an `.await`, or a second
+    /// borrow (the forwarding path and the `get` command) could panic.
+    pub(crate) scoped_flood_limiter: RefCell<ratelimit::ScopedFloodLimiter>,
     last_snr_quarters: AtomicI16,
 }
 
@@ -206,6 +211,7 @@ impl<P: Platform, S: Storage> AppContext<P, S> {
             last_rssi: AtomicI16::new(0),
             noise_floor_dbm: Cell::new(None),
             fem_gain_support: FemGainSupport::default(),
+            scoped_flood_limiter: RefCell::new(ratelimit::ScopedFloodLimiter::default()),
             last_snr_quarters: AtomicI16::new(0),
         }
     }
@@ -1629,7 +1635,7 @@ async fn prepare_flood_forward<P: Platform, S: Storage>(
         false
     };
 
-    let Some((unscoped, max_unscoped_hops, max_advert_hops, loop_detection)) = context
+    let Some((unscoped, max_unscoped_hops, max_advert_hops, loop_detection, ratelimit)) = context
         .with_config(|config| {
             config.regions().match_flood_region(&packet).map(|region| {
                 (
@@ -1637,6 +1643,7 @@ async fn prepare_flood_forward<P: Platform, S: Storage>(
                     config.flood_max_unscoped_hops(),
                     config.flood_max_advert_hops(),
                     config.loop_detection(),
+                    config.flood_ratelimit_scoped(),
                 )
             })
         })
@@ -1665,6 +1672,32 @@ async fn prepare_flood_forward<P: Platform, S: Storage>(
         Ok(signature) => signature,
         Err(_) => return ForwardDecision::Drop("dedup signature failed"),
     };
+
+    // Optional load-adaptive hop limit for scoped channel floods
+    // (`ratelimit.flood.scoped`). Every heard flood is counted, also when it is
+    // not forwarded, so the measured rate is the load on the channel.
+    if !unscoped
+        && matches!(
+            packet.payload.kind(),
+            PayloadKind::GroupText | PayloadKind::GroupData
+        )
+    {
+        let verdict = context.scoped_flood_limiter.borrow_mut().observe(
+            context.platform.now_millis(),
+            signature,
+            hop_count,
+            ratelimit,
+        );
+        if let Some(active) = verdict.transition {
+            let state = if active { "on" } else { "off" };
+            info!("Rate limit: scoped flood limit {}", state);
+            crate::platform::log_fmt(format_args!("scoped flood rate limit {state}"));
+        }
+        if !verdict.forward {
+            return ForwardDecision::DoNotForward;
+        }
+    }
+
     if packet.append_flood_hop(node_hash).is_err() {
         return ForwardDecision::DoNotForward;
     }

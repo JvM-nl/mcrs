@@ -1,6 +1,7 @@
 use super::{
     LoopDetection,
     identity::{self, Identity, PrivateKey},
+    ratelimit::FloodRateLimit,
     regions::{RegionError, RegionMap},
 };
 use alloc::{format, string::String, vec::Vec};
@@ -53,6 +54,7 @@ pub struct AppConfig {
     repeat_enabled: bool,
     flood_max_unscoped_hops: u8,
     flood_max_advert_hops: u8,
+    flood_ratelimit_scoped: Option<FloodRateLimit>,
     advert_interval_minutes: u32,
     flood_advert_interval_hours: u32,
     sensor_interval_minutes: u32,
@@ -323,6 +325,7 @@ impl AppConfig {
             repeat_enabled: stored.repeat_enabled,
             flood_max_unscoped_hops: stored.flood_max_unscoped_hops,
             flood_max_advert_hops: stored.flood_max_advert_hops,
+            flood_ratelimit_scoped: stored.flood_ratelimit_scoped,
             advert_interval_minutes: stored.advert_interval_minutes,
             flood_advert_interval_hours: stored.flood_advert_interval_hours,
             sensor_interval_minutes: stored.sensor_interval_minutes,
@@ -558,6 +561,9 @@ impl AppConfig {
             "dutycycle" => self.duty_cycle_percent = defaults.duty_cycle_percent,
             "flood.max.unscoped" => self.flood_max_unscoped_hops = defaults.flood_max_unscoped_hops,
             "flood.max.advert" => self.flood_max_advert_hops = defaults.flood_max_advert_hops,
+            "ratelimit.flood.scoped" => {
+                self.flood_ratelimit_scoped = defaults.flood_ratelimit_scoped
+            }
             "repeat" => self.repeat_enabled = defaults.repeat_enabled,
             "lowvoltage.enabled" => self.lowvoltage.enabled = defaults.lowvoltage.enabled,
             "lowvoltage.sleep" | "lowvoltage.wake" | "lowvoltage.interval" => {
@@ -614,6 +620,10 @@ impl AppConfig {
 
     pub fn flood_max_advert_hops(&self) -> u8 {
         self.flood_max_advert_hops
+    }
+
+    pub fn flood_ratelimit_scoped(&self) -> Option<FloodRateLimit> {
+        self.flood_ratelimit_scoped
     }
 
     pub fn advert_interval_minutes(&self) -> u32 {
@@ -814,6 +824,14 @@ impl AppConfig {
         Ok(())
     }
 
+    pub fn set_flood_ratelimit_scoped(
+        &mut self,
+        limit: Option<FloodRateLimit>,
+    ) -> Result<(), ConfigError> {
+        self.flood_ratelimit_scoped = limit;
+        Ok(())
+    }
+
     pub fn set_path_hash_mode(&mut self, mode: u8) -> Result<(), ConfigError> {
         validate_path_hash_mode(mode)?;
         self.path_hash_mode = mode;
@@ -983,6 +1001,7 @@ struct StoredAppConfig {
     repeat_enabled: bool,
     flood_max_unscoped_hops: u8,
     flood_max_advert_hops: u8,
+    flood_ratelimit_scoped: Option<FloodRateLimit>,
     advert_interval_minutes: u32,
     flood_advert_interval_hours: u32,
     sensor_interval_minutes: u32,
@@ -1037,6 +1056,7 @@ impl StoredAppConfig {
             repeat_enabled: false,
             flood_max_unscoped_hops: 0,
             flood_max_advert_hops: 0,
+            flood_ratelimit_scoped: None,
             advert_interval_minutes: 0,
             flood_advert_interval_hours: 0,
             sensor_interval_minutes: 1,
@@ -1085,6 +1105,7 @@ impl StoredAppConfig {
             repeat_enabled: config.repeat_enabled,
             flood_max_unscoped_hops: config.flood_max_unscoped_hops,
             flood_max_advert_hops: config.flood_max_advert_hops,
+            flood_ratelimit_scoped: config.flood_ratelimit_scoped,
             advert_interval_minutes: config.advert_interval_minutes,
             flood_advert_interval_hours: config.flood_advert_interval_hours,
             sensor_interval_minutes: config.sensor_interval_minutes,
@@ -1265,6 +1286,13 @@ fn decode_config_layer(
             }
             "flood.max.advert" => {
                 config.flood_max_advert_hops = parse_flood_max_hops(&value)?;
+            }
+            "ratelimit.flood.scoped" => {
+                config.flood_ratelimit_scoped = if value.trim() == "off" {
+                    None
+                } else {
+                    Some(FloodRateLimit::parse(&value)?)
+                };
             }
             "advert.interval" => {
                 config.advert_interval_minutes = clamp_advert_interval(value.parse::<u32>().ok()?);
@@ -1518,6 +1546,16 @@ fn encode_config_delta(config: &StoredAppConfig, defaults: &StoredAppConfig) -> 
             config.flood_max_advert_hops
         );
     }
+    if config.flood_ratelimit_scoped != defaults.flood_ratelimit_scoped {
+        match config.flood_ratelimit_scoped {
+            Some(limit) => {
+                let _ = writeln!(&mut out, "ratelimit.flood.scoped={limit}");
+            }
+            None => {
+                let _ = writeln!(&mut out, "ratelimit.flood.scoped=off");
+            }
+        }
+    }
     if config.advert_interval_minutes != defaults.advert_interval_minutes {
         let _ = writeln!(
             &mut out,
@@ -1696,6 +1734,14 @@ fn encode_full_config_text_redacted(config: &StoredAppConfig, redact_secrets: bo
         "flood.max.advert={}",
         config.flood_max_advert_hops
     );
+    match config.flood_ratelimit_scoped {
+        Some(limit) => {
+            let _ = writeln!(&mut out, "ratelimit.flood.scoped={limit}");
+        }
+        None => {
+            let _ = writeln!(&mut out, "ratelimit.flood.scoped=off");
+        }
+    }
     let _ = writeln!(
         &mut out,
         "advert.interval={}",
@@ -2918,6 +2964,30 @@ mod tests {
         assert!(!app.radio().fem_tx_gain);
         app.unset("radio.fem.txgain").unwrap();
         assert!(app.radio().fem_tx_gain);
+    }
+
+    #[test]
+    fn flood_ratelimit_scoped_round_trips_and_unsets() {
+        let image = network_defaults("");
+        assert_eq!(image.flood_ratelimit_scoped, None);
+
+        let stored = decode_config_text(b"ratelimit.flood.scoped=15,16\n", &image).unwrap();
+        assert_eq!(
+            stored.flood_ratelimit_scoped,
+            Some(FloodRateLimit {
+                messages_per_minute: 15,
+                hops: 16
+            })
+        );
+        let saved = encode_config_text(&stored);
+        let restored = decode_config_text(&saved, &image).unwrap();
+        assert_eq!(restored.flood_ratelimit_scoped, stored.flood_ratelimit_scoped);
+
+        let mut app = AppConfig::from_stored(restored, "test");
+        app.unset("ratelimit.flood.scoped").unwrap();
+        assert_eq!(app.flood_ratelimit_scoped(), None);
+
+        assert!(decode_config_text(b"ratelimit.flood.scoped=0,16\n", &image).is_none());
     }
 
     #[test]

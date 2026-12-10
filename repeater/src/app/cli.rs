@@ -1214,6 +1214,29 @@ async fn handle_get_command<P: Platform, S: Storage>(
                 .with_config(|config| format!("> {}", config.flood_max_advert_hops()))
                 .await
         }
+        "ratelimit.flood.scoped" => {
+            match context
+                .with_config(|config| config.flood_ratelimit_scoped())
+                .await
+            {
+                Some(limit) => {
+                    let now_s = crate::app::ratelimit::seconds(context.platform.now_millis());
+                    let limiter = context.scoped_flood_limiter.borrow();
+                    if limiter.is_active(now_s) {
+                        let left = limiter.remaining_seconds(now_s);
+                        format!(
+                            "> {limit} (limit on, {}m{:02}s left, {} dropped)",
+                            left / 60,
+                            left % 60,
+                            limiter.dropped()
+                        )
+                    } else {
+                        format!("> {limit} (limit off, {} dropped)", limiter.dropped())
+                    }
+                }
+                None => String::from("> off"),
+            }
+        }
         "repeat" => {
             context
                 .with_config(|config| {
@@ -1598,6 +1621,29 @@ async fn handle_set_command<P: Platform, S: Storage>(
             .await
         {
             Ok(()) => format!("OK - flood.max.advert now: {}", hops),
+            Err(error) => format!("Error: {}", error),
+        };
+    }
+
+    if let Some(value) = config.strip_prefix("ratelimit.flood.scoped ").map(str::trim) {
+        let limit = if value == "off" {
+            None
+        } else {
+            let Some(limit) = crate::app::ratelimit::FloodRateLimit::parse(value) else {
+                return String::from(
+                    "Error, invalid ratelimit.flood.scoped (expected <messages per minute 1-60>,<hops 1-63> or off)",
+                );
+            };
+            Some(limit)
+        };
+        return match context
+            .update_config(|config| config.set_flood_ratelimit_scoped(limit))
+            .await
+        {
+            Ok(()) => match limit {
+                Some(limit) => format!("OK - ratelimit.flood.scoped now: {limit}"),
+                None => String::from("OK - ratelimit.flood.scoped now: off"),
+            },
             Err(error) => format!("Error: {}", error),
         };
     }
