@@ -1,6 +1,7 @@
 use super::{
     LoopDetection,
     identity::{self, Identity, PrivateKey},
+    ratelimit::{self, FloodRateLimit},
     regions::{RegionError, RegionMap},
 };
 use alloc::{format, string::String, vec::Vec};
@@ -53,6 +54,7 @@ pub struct AppConfig {
     repeat_enabled: bool,
     flood_max_unscoped_hops: u8,
     flood_max_advert_hops: u8,
+    flood_ratelimit: FloodRateLimit,
     advert_interval_minutes: u32,
     flood_advert_interval_hours: u32,
     sensor_interval_minutes: u32,
@@ -323,6 +325,7 @@ impl AppConfig {
             repeat_enabled: stored.repeat_enabled,
             flood_max_unscoped_hops: stored.flood_max_unscoped_hops,
             flood_max_advert_hops: stored.flood_max_advert_hops,
+            flood_ratelimit: stored.flood_ratelimit,
             advert_interval_minutes: stored.advert_interval_minutes,
             flood_advert_interval_hours: stored.flood_advert_interval_hours,
             sensor_interval_minutes: stored.sensor_interval_minutes,
@@ -558,6 +561,8 @@ impl AppConfig {
             "dutycycle" => self.duty_cycle_percent = defaults.duty_cycle_percent,
             "flood.max.unscoped" => self.flood_max_unscoped_hops = defaults.flood_max_unscoped_hops,
             "flood.max.advert" => self.flood_max_advert_hops = defaults.flood_max_advert_hops,
+            // Resets the whole limit: on/off, the percentage and the hops.
+            "ratelimit.flood" => self.flood_ratelimit = defaults.flood_ratelimit,
             "repeat" => self.repeat_enabled = defaults.repeat_enabled,
             "lowvoltage.enabled" => self.lowvoltage.enabled = defaults.lowvoltage.enabled,
             "lowvoltage.sleep" | "lowvoltage.wake" | "lowvoltage.interval" => {
@@ -614,6 +619,10 @@ impl AppConfig {
 
     pub fn flood_max_advert_hops(&self) -> u8 {
         self.flood_max_advert_hops
+    }
+
+    pub fn flood_ratelimit(&self) -> FloodRateLimit {
+        self.flood_ratelimit
     }
 
     pub fn advert_interval_minutes(&self) -> u32 {
@@ -814,6 +823,11 @@ impl AppConfig {
         Ok(())
     }
 
+    pub fn set_flood_ratelimit(&mut self, limit: FloodRateLimit) -> Result<(), ConfigError> {
+        self.flood_ratelimit = limit;
+        Ok(())
+    }
+
     pub fn set_path_hash_mode(&mut self, mode: u8) -> Result<(), ConfigError> {
         validate_path_hash_mode(mode)?;
         self.path_hash_mode = mode;
@@ -983,6 +997,7 @@ struct StoredAppConfig {
     repeat_enabled: bool,
     flood_max_unscoped_hops: u8,
     flood_max_advert_hops: u8,
+    flood_ratelimit: FloodRateLimit,
     advert_interval_minutes: u32,
     flood_advert_interval_hours: u32,
     sensor_interval_minutes: u32,
@@ -1037,6 +1052,7 @@ impl StoredAppConfig {
             repeat_enabled: false,
             flood_max_unscoped_hops: 0,
             flood_max_advert_hops: 0,
+            flood_ratelimit: FloodRateLimit::DEFAULT,
             advert_interval_minutes: 0,
             flood_advert_interval_hours: 0,
             sensor_interval_minutes: 1,
@@ -1085,6 +1101,7 @@ impl StoredAppConfig {
             repeat_enabled: config.repeat_enabled,
             flood_max_unscoped_hops: config.flood_max_unscoped_hops,
             flood_max_advert_hops: config.flood_max_advert_hops,
+            flood_ratelimit: config.flood_ratelimit,
             advert_interval_minutes: config.advert_interval_minutes,
             flood_advert_interval_hours: config.flood_advert_interval_hours,
             sensor_interval_minutes: config.sensor_interval_minutes,
@@ -1265,6 +1282,15 @@ fn decode_config_layer(
             }
             "flood.max.advert" => {
                 config.flood_max_advert_hops = parse_flood_max_hops(&value)?;
+            }
+            "ratelimit.flood.enabled" => {
+                config.flood_ratelimit.enabled = value.parse::<bool>().ok()?;
+            }
+            "ratelimit.flood.percent" => {
+                config.flood_ratelimit.load_percent = ratelimit::parse_percent(&value)?;
+            }
+            "ratelimit.flood.hops" => {
+                config.flood_ratelimit.max_hops = ratelimit::parse_hops(&value)?;
             }
             "advert.interval" => {
                 config.advert_interval_minutes = clamp_advert_interval(value.parse::<u32>().ok()?);
@@ -1518,6 +1544,27 @@ fn encode_config_delta(config: &StoredAppConfig, defaults: &StoredAppConfig) -> 
             config.flood_max_advert_hops
         );
     }
+    if config.flood_ratelimit.enabled != defaults.flood_ratelimit.enabled {
+        let _ = writeln!(
+            &mut out,
+            "ratelimit.flood.enabled={}",
+            config.flood_ratelimit.enabled
+        );
+    }
+    if config.flood_ratelimit.load_percent != defaults.flood_ratelimit.load_percent {
+        let _ = writeln!(
+            &mut out,
+            "ratelimit.flood.percent={}",
+            config.flood_ratelimit.load_percent
+        );
+    }
+    if config.flood_ratelimit.max_hops != defaults.flood_ratelimit.max_hops {
+        let _ = writeln!(
+            &mut out,
+            "ratelimit.flood.hops={}",
+            config.flood_ratelimit.max_hops
+        );
+    }
     if config.advert_interval_minutes != defaults.advert_interval_minutes {
         let _ = writeln!(
             &mut out,
@@ -1695,6 +1742,21 @@ fn encode_full_config_text_redacted(config: &StoredAppConfig, redact_secrets: bo
         &mut out,
         "flood.max.advert={}",
         config.flood_max_advert_hops
+    );
+    let _ = writeln!(
+        &mut out,
+        "ratelimit.flood.enabled={}",
+        config.flood_ratelimit.enabled
+    );
+    let _ = writeln!(
+        &mut out,
+        "ratelimit.flood.percent={}",
+        config.flood_ratelimit.load_percent
+    );
+    let _ = writeln!(
+        &mut out,
+        "ratelimit.flood.hops={}",
+        config.flood_ratelimit.max_hops
     );
     let _ = writeln!(
         &mut out,
@@ -2918,6 +2980,38 @@ mod tests {
         assert!(!app.radio().fem_tx_gain);
         app.unset("radio.fem.txgain").unwrap();
         assert!(app.radio().fem_tx_gain);
+    }
+
+    #[test]
+    fn flood_ratelimit_round_trips_and_unsets() {
+        let image = network_defaults("");
+        assert_eq!(image.flood_ratelimit, FloodRateLimit::DEFAULT);
+
+        let text = b"ratelimit.flood.enabled=true\nratelimit.flood.percent=15\nratelimit.flood.hops=8\n";
+        let stored = decode_config_text(text, &image).unwrap();
+        let expected = FloodRateLimit {
+            enabled: true,
+            load_percent: 15,
+            max_hops: 8,
+        };
+        assert_eq!(stored.flood_ratelimit, expected);
+        let saved = encode_config_text(&stored);
+        let restored = decode_config_text(&saved, &image).unwrap();
+        assert_eq!(restored.flood_ratelimit, expected);
+
+        // `unset ratelimit.flood` resets the switch, the percentage and the hops.
+        let mut app = AppConfig::from_stored(restored, "test");
+        app.unset("ratelimit.flood").unwrap();
+        assert_eq!(app.flood_ratelimit(), FloodRateLimit::DEFAULT);
+
+        for invalid in [
+            &b"ratelimit.flood.percent=1\n"[..],
+            b"ratelimit.flood.percent=21\n",
+            b"ratelimit.flood.hops=0\n",
+            b"ratelimit.flood.hops=64\n",
+        ] {
+            assert!(decode_config_text(invalid, &image).is_none());
+        }
     }
 
     #[test]

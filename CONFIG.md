@@ -136,6 +136,8 @@ Telnet has the same privilege level as the serial console and requires no additi
 | --- | --- | --- | --- |
 | `set flood.max.unscoped <hops>` | `5` | Integer `0`–`63` | Maximum hops for messages being flooded without a region. |
 | `set flood.max.advert <hops>` | `3` | Integer `0`–`63` | Maximum hops for flooded node advertisements. |
+| `set ratelimit.flood <on\|off\|percent>` | off | `on`, `off` or `2`–`20` | Optional load-based hop limit for floods. Repeater measures channel busy time per minute; above 18% (default) the limit activates for 5 min, each overshoot restarts the timer. Active: floods ≥ `ratelimit.flood.hops` hops are dropped. `on`/`off` = toggle; percentage = threshold + on. `unset` resets all. `get` shows threshold, load, status, timer, dropped floods. |
+| `set ratelimit.flood.hops <hops>` | `12` | Integer `1`–`63` | Hop limit (rate limit active). Strictest of `flood.max.unscoped` / `flood.max.advert` applies. Hops above max path length are ignored. |
 | `set path.hash.mode <mode>` | `2` | `0` = 1 byte, `1` = 2 bytes, `2` = 3 bytes | Size of node identifiers in this repeater’s advert paths. Larger identifiers reduce collisions but use more space. |
 | `set multi.acks <state>` | `0` | `0`, `1` | Adds a multipart copy when forwarding direct ACKs, followed by the ordinary ACK 300 ms later. Incoming multipart ACKs are supported with either setting. |
 | `set loop.detect <mode>` | `minimal` | `off`, `minimal`, `moderate`, `strict` | Stops forwarding packets that appear to have visited this repeater already. `strict` rejects on the first match; `minimal` tolerates more matches with short identifiers. |

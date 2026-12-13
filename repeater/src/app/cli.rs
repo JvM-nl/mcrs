@@ -1214,6 +1214,39 @@ async fn handle_get_command<P: Platform, S: Storage>(
                 .with_config(|config| format!("> {}", config.flood_max_advert_hops()))
                 .await
         }
+        "ratelimit.flood" => {
+            let limit = context.with_config(|config| config.flood_ratelimit()).await;
+            let now_ms = context.platform.now_millis();
+            let mut limiter = context.flood_limiter.borrow_mut();
+            limiter.refresh(now_ms, context.rx_airtime_total_ms(), limit);
+            let load = match limiter.load_tenths() {
+                Some(tenths) => format!("{}.{}%", tenths / 10, tenths % 10),
+                None => String::from("n/a"),
+            };
+            if !limit.enabled {
+                format!("> off (load {load})")
+            } else if limiter.is_active(now_ms) {
+                let left = limiter.remaining_ms(now_ms) / 1000;
+                format!(
+                    "> {}% (last min: {load}, limit on, {}m{:02}s left, {} dropped)",
+                    limit.load_percent,
+                    left / 60,
+                    left % 60,
+                    limiter.dropped()
+                )
+            } else {
+                format!(
+                    "> {}% (last min: {load}, limit off, {} dropped)",
+                    limit.load_percent,
+                    limiter.dropped()
+                )
+            }
+        }
+        "ratelimit.flood.hops" => {
+            context
+                .with_config(|config| format!("> {}", config.flood_ratelimit().max_hops))
+                .await
+        }
         "repeat" => {
             context
                 .with_config(|config| {
@@ -1598,6 +1631,48 @@ async fn handle_set_command<P: Platform, S: Storage>(
             .await
         {
             Ok(()) => format!("OK - flood.max.advert now: {}", hops),
+            Err(error) => format!("Error: {}", error),
+        };
+    }
+
+    if let Some(value) = config.strip_prefix("ratelimit.flood ").map(str::trim) {
+        let Some(setting) = crate::app::ratelimit::parse_load(value) else {
+            return String::from(
+                "Error, invalid ratelimit.flood (expected on, off or 2-20)",
+            );
+        };
+        return match context
+            .update_config(|config| {
+                let limit = config.flood_ratelimit().with_load(setting);
+                config.set_flood_ratelimit(limit)
+            })
+            .await
+        {
+            Ok(()) => {
+                let limit = context.with_config(|config| config.flood_ratelimit()).await;
+                if limit.enabled {
+                    format!("OK - ratelimit.flood on ({}%)", limit.load_percent)
+                } else {
+                    String::from("OK - ratelimit.flood off")
+                }
+            }
+            Err(error) => format!("Error: {}", error),
+        };
+    }
+
+    if let Some(value) = config.strip_prefix("ratelimit.flood.hops ").map(str::trim) {
+        let Some(hops) = crate::app::ratelimit::parse_hops(value) else {
+            return String::from("Error, invalid ratelimit.flood.hops (expected 1-63)");
+        };
+        return match context
+            .update_config(|config| {
+                let mut limit = config.flood_ratelimit();
+                limit.max_hops = hops;
+                config.set_flood_ratelimit(limit)
+            })
+            .await
+        {
+            Ok(()) => format!("OK - ratelimit.flood.hops now: {}", hops),
             Err(error) => format!("Error: {}", error),
         };
     }
